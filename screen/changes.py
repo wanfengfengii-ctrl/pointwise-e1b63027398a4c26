@@ -92,10 +92,33 @@ def read_outcome(db, program_id, request_id):
         return {'decision': _read_decision(db, program_id, request_id)}
 
 
-def _append_placements(previous, entry, through):
-    end = max((item.start + item.cue.duration - 1 for item in previous.entries), default=0)
-    tail = find_schedule((entry.for_schedule(),), first_beat=max(through, end) + 1)
-    return None if tail is None else previous.placements() + [asdict(tail[0])]
+def _actual_starts(db, program_id, through):
+    """First displayed beat for every key the screen has actually put on air."""
+    rows = db.execute('''SELECT frame FROM actual_frames
+                         WHERE program_id = ? AND beat <= ? ORDER BY beat''',
+                      (program_id, through))
+    starts = {}
+    for row in rows:
+        frame = json.loads(row['frame'])
+        key = frame.get('key')
+        if key is not None:
+            starts.setdefault(key, frame['beat'])
+    return starts
+
+
+def _resolve_placements(proposed, starts, through):
+    """Keep the aired prefix intact and reschedule only cues that have not started."""
+    obligations = {item.key: item for item in proposed}
+    fixed = {key: start for key, start in starts.items() if key in obligations}
+    occupied = set()
+    for key, start in fixed.items():
+        cue = obligations[key].cue
+        occupied.update(range(max(through + 1, start), start + cue.duration))
+    remaining = (replace(item.cue, cue_id=key) for key, item in obligations.items() if key not in fixed)
+    tail = find_schedule(remaining, first_beat=through + 1, occupied=occupied)
+    if tail is None:
+        return None
+    return [(key, start) for key, start in fixed.items()] + [(item.cue_id, item.start) for item in tail]
 
 
 def apply_plan_change(db, program_id, request_id, cue, candidate=None):
@@ -112,30 +135,29 @@ def apply_plan_change(db, program_id, request_id, cue, candidate=None):
             return {'decision': saved}
 
         plan = read_plan(db, program_id)
-        entry = PlannedCue(cue, claim_origin(cue), 0)
-        proposed = plan.entries + (entry,)
-        if candidate is None:
-            through = get_position(db, program_id).beat
-            placements = _append_placements(plan, entry, through)
-        else:
+        if candidate is not None:
             require_fields(candidate, 'through', 'version', 'placements')
-            through = require_integer(candidate['through'], 'through', minimum=0, maximum=MAX_BEAT)
+            require_integer(candidate['through'], 'through', minimum=0, maximum=MAX_BEAT)
             version = require_integer(candidate['version'], 'version', minimum=0)
             if version != plan.version:
                 return {'decision': None}
-            placements = candidate['placements']
+
+        position = get_position(db, program_id)
+        through = position.beat
+        entry = PlannedCue(cue, claim_origin(cue), 0)
+        proposed = plan.entries + (entry,)
+        starts = _resolve_placements(proposed, _actual_starts(db, program_id, through), through)
 
         version = plan.version
         status = 'incompatible'
-        if placements is not None:
-            placements = parse_placements(placements)
-            starts = {item.cue_id: item.start for item in placements}
-            if starts.keys() != {item.key for item in proposed}:
-                return {'decision': None}
-            validate_timeline(tuple(item.for_schedule() for item in proposed), placements)
-            updated = [replace(item, start=starts[item.key]) for item in proposed]
-            version = _save_updated_plan(db, plan, updated)
-            status = 'accepted'
+        if starts is not None:
+            placements = tuple(Placement(key, start) for key, start in starts)
+            if {item.cue_id for item in placements} == {item.key for item in proposed}:
+                validate_timeline(tuple(item.for_schedule() for item in proposed), placements)
+                by_key = {item.cue_id: item.start for item in placements}
+                updated = [replace(item, start=by_key[item.key]) for item in proposed]
+                version = _save_updated_plan(db, plan, updated)
+                status = 'accepted'
         decision = {'program_id': program_id, 'request_id': request_id, 'cue': asdict(cue),
                     'status': status, 'version': version, 'decided_after': through}
         db.execute('INSERT INTO outcomes VALUES (?, ?, ?)', (program_id, request_id, dump_json(decision)))
@@ -154,14 +176,13 @@ def publish_plan(db, program_id, version, placements):
     placements = parse_placements(placements)
     with transaction(db):
         plan = read_plan(db, program_id)
+        if version < plan.version:
+            return {'status': 'stale', 'version': plan.version}
         if version > plan.version:
             raise BusinessError(409, 'plan_conflict', 'The referenced version does not yet exist')
         position = get_position(db, program_id)
         starts = {item.cue_id: item.start for item in placements}
         entries = plan.entries
-        if version < plan.version:
-            # An operator replaying a saved table only refreshes the rows in that table.
-            entries = tuple(item for item in entries if item.key in starts)
         validate_timeline(tuple(item.for_schedule() for item in entries), placements)
         for entry in entries:
             proposed = starts[entry.key]

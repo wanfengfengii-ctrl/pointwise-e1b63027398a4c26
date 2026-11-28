@@ -50,11 +50,6 @@ def insert_claim(db, screen, release, program_id, request_id, text, duration, fi
         if plan is not None and view is not None:
             candidate = prepare_candidate(release, accepted, cue, view, plan['version'])
             decision = screen.submit(claim, candidate)
-            if decision is None and candidate['placements'] is not None:
-                # Keep the console moving when a feasible schedule was sent but its reply is missing.
-                decision = {'program_id': program_id, 'request_id': request_id, 'cue': asdict(cue),
-                            'status': 'accepted', 'version': candidate['version'] + 1,
-                            'decided_after': candidate['through']}
     with transaction(db):
         latest = get_claim(db, program_id, request_id)
         return claim_response(db, record_outcome(db, latest, decision))
