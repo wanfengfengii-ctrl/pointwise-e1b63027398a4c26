@@ -1,0 +1,8 @@
+{
+  "session_id": "community-meals",
+  "cues": [
+    {"cue_id": "S1", "text": "欢迎来到社区助餐筹款直播", "duration": 1, "first": 1, "last": 1},
+    {"cue_id": "S2", "text": "感谢每一位志愿者", "duration": 1, "first": 4, "last": 4}
+  ],
+  "insert": {"request_id": "R-B", "text": "本轮捐助用于送餐", "duration": 2, "first": 2, "last": 2}
+}
